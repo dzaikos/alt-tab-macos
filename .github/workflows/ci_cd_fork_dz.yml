@@ -1,16 +1,12 @@
 name: AltTab Pro Free ARM Build
 on:
   workflow_dispatch:
-env:
-  BUILD_DIR: ${{ github.workspace }}
-  XCODE_BUILD_PATH: DerivedData/Build/Products/Release
-  VERSION_FILE: VERSION.txt
-  APP_NAME: AltTab
 jobs:
   sync:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v6
+      - name: Sync upstream
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
           ref: master
@@ -28,34 +24,84 @@ jobs:
     runs-on: xcode-27
     needs: sync
     steps:
-      - uses: actions/checkout@v6
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
+      - name: Checkout repository
+        uses: actions/checkout@v6
         with:
           fetch-depth: 0
           ref: master
-      - run: sudo xcode-select -s /Applications/Xcode_27.1.app/Contents/Developer
-      - run: |
-          sed -i '' 's/\(xcodebuild -project alt-tab-macos.xcodeproj -scheme Release -derivedDataPath DerivedData\)/\1 -destination "platform=macOS,arch=arm64" ARCHS="arm64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM=""/' scripts/build_app.sh
-          sed -i '' "s/    for architecture in ('x86_64', 'arm64'):/    for architecture in ('arm64',):/" scripts/l10n/check_sparkle_update_titles.py
-          sed -i '' 's/\(    func computeState() -> LicenseState {\)/\1\n        return .pro\n        #if false/' src/pro/license/LicenseManager.swift
-          sed -i '' 's/\(        return computeTrialState()\)/\1\n        #endif/' src/pro/license/LicenseManager.swift
-          sed -i '' 's/\(        UserDefaults.standard.register(defaults: \["NSApplicationCrashOnExceptions": true\])\)/\1\n        #if false/' src/vendors/AppCenterCrashes.swift
-          sed -i '' 's/\(        AppCenter.start(withAppSecret: AppCenterCrash.secret, services: \[Crashes.self\])\)/\1\n        #endif/' src/vendors/AppCenterCrashes.swift
-      - run: |
-          VERSION=$(git describe --tags --abbrev=0 | sed 's/^v//')
-          echo "$VERSION" >"$VERSION_FILE"
-          echo "APP_VERSION=$VERSION" >> "$GITHUB_ENV"
-      - run: scripts/replace_environment_variables_in_app.sh
-        env:
-          APPCENTER_SECRET: ""
-      - run: scripts/build_app.sh
-      - run: ditto -c -k --sequesterRsrc --keepParent "$XCODE_BUILD_PATH/$APP_NAME.app" "$APP_NAME-$APP_VERSION.zip"
-      - run: gh release create "v${{ env.APP_VERSION }}" "${{ env.APP_NAME }}-${{ env.APP_VERSION }}.zip" --title "v${{ env.APP_VERSION }}" --notes "AltTab Pro for Apple Silicon (ARM) architecture. Bypasses license check to enable Pro features and disables crash reporting telemetry. This application is not notarized, in Terminal run \`xattr -cr /Applications/AltTab.app\` to bypass Gatekeeper. If you like this software, support the [upstream developer](https://github.com/lwouis/alt-tab-macos)." --target master
+      - name: Checkout latest tag
+        run: |
+          APP_VERSION=$(git describe --tags --abbrev=0 | sed 's/^v//')
+          git checkout "v$APP_VERSION"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+          echo "$APP_VERSION" > VERSION.txt
+          mkdir -p config
+          cat > config/local.xcconfig << EOF
+          CURRENT_PROJECT_VERSION = $APP_VERSION
+          APPCENTER_SECRET =
+          EOF
+      - name: Patch source
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import re
+          def replace_swift_function(file_path: str, signature_pattern: str, replacement_body: str) -> None:
+            path = Path(file_path)
+            src = path.read_text(encoding="utf-8")
+            match = re.search(signature_pattern, src, re.M)
+            assert match, f"Signature not found in {file_path}: {signature_pattern}"
+            brace_start = src.index("{", match.start())
+            depth = 0
+            i = brace_start
+            while i < len(src):
+              ch = src[i]
+              if ch == "{":
+                depth += 1
+              elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                  break
+              i += 1
+            assert depth == 0, f"Unbalanced braces in {file_path}"
+            indent = re.match(r"^[ \t]*", match.group(0)).group(0)
+            body_lines = "\n".join(f"{indent}    {line}" for line in replacement_body.splitlines())
+            replaced = f"{match.group(0)}\n{body_lines}\n{indent}}}"
+            patched = src[: match.start()] + replaced + src[i + 1 :]
+            path.write_text(patched, encoding="utf-8")
+          replace_swift_function(
+            "src/pro/license/LicenseManager.swift",
+            r"^[ \t]*func computeState\(\)\s*->\s*LicenseState\s*\{",
+            "return .pro",
+          )
+          def disable_appcentercrash() -> None:
+            app_path = Path("src/App.swift")
+            app_src = app_path.read_text(encoding="utf-8")
+            app_pattern = re.compile(
+              r"^[ \t]*App\.appCenterDelegate\s*=\s*AppCenterCrash\(\)\s*\n",
+              re.M,
+            )
+            app_patched, app_count = app_pattern.subn("", app_src, count=1)
+            assert app_count == 1, f"App.swift patch matched {app_count} times"
+            app_path.write_text(app_patched, encoding="utf-8")
+          disable_appcentercrash()
+          EOF
+      - name: Build AltTab
+        run: xcodebuild -project alt-tab-macos.xcodeproj -scheme Release -derivedDataPath DerivedData -destination "platform=macOS,arch=arm64" ARCHS="arm64" ONLY_ACTIVE_ARCH=NO CODE_SIGN_IDENTITY="-" DEVELOPMENT_TEAM=""
+      - name: Package AltTab
+        run: ditto -c -k --sequesterRsrc --keepParent "DerivedData/Build/Products/Release/AltTab.app" "AltTab-${{ env.APP_VERSION }}.zip"
+      - name: Create GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TARGET_COMMIT=$(git rev-list -n 1 "refs/tags/v${{ env.APP_VERSION }}")
+          gh release create "v${{ env.APP_VERSION }}" "AltTab-${{ env.APP_VERSION }}.zip" --title "v${{ env.APP_VERSION }}" --notes "AltTab Pro for Apple Silicon (ARM) architecture. Bypasses license check to enable Pro features and disables crash reporting telemetry. This application is not notarized, in Terminal run \`xattr -cr /Applications/AltTab.app\` to bypass Gatekeeper. If you like this software, support the [upstream developer](https://github.com/lwouis/alt-tab-macos)." --target "$TARGET_COMMIT"
   dispatch:
     runs-on: ubuntu-latest
     needs: build
     steps:
-      - run: gh workflow run update-cask.yml --repo dzaikos/homebrew-tap --ref master -f cask="alt-tab"
+      - name: Dispatch Homebrew workflow
         env:
           GH_TOKEN: ${{ secrets.DISPATCH }}
+        run: gh workflow run update-cask.yml --repo dzaikos/homebrew-tap --ref master -f cask="alt-tab"
